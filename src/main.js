@@ -178,6 +178,7 @@ function buildCard(sample, params) {
     opacity:         { value: params.opacity },
     burstValue:      { value: 0.0 },          // クリックで 0→1→0
     burstAmp:        { value: params.burstAmp }, // 飛距離
+    burstOrigin:     { value: new THREE.Vector2(0, 0) }, // クリック基準点（画像空間）
   };
 
   writeSampleData(geometry, uniforms, sample);
@@ -265,7 +266,17 @@ function createCard({ kind, src, word, label, color, glow }, params) {
   }
 
   el.addEventListener('mouseenter', () => { playing = true; progress = 0; });
-  el.addEventListener('click', () => { bursting = true; burstProgress = 0; });
+  el.addEventListener('click', (e) => {
+    // クリック位置 → 画像空間（offset と同じ中心原点・Y上向き）へ変換
+    const rect = el.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / rect.width;   // 0..1
+    const ny = (e.clientY - rect.top) / rect.height;   // 0..1（上→下）
+    if (scene) scene.uniforms.burstOrigin.value.set(
+      (nx - 0.5) * IMG_W,   //  左-,右+
+      (0.5 - ny) * IMG_H    //  上+,下-
+    );
+    bursting = true; burstProgress = 0;
+  });
 
   function resize() {
     if (!scene) return;
@@ -296,7 +307,10 @@ function createCard({ kind, src, word, label, color, glow }, params) {
   // GUI: ホバー演出を手動再生
   function replay() { playing = true; progress = 0; }
   // GUI: クリックバーストを手動再生
-  function burst() { bursting = true; burstProgress = 0; }
+  function burst() {
+    if (scene) scene.uniforms.burstOrigin.value.set(0, 0); // 中心基準
+    bursting = true; burstProgress = 0;
+  }
 
   function update(dt) {
     if (!scene) return;

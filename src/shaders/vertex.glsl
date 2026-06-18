@@ -33,6 +33,7 @@ uniform float imagePixelRatio;
 uniform float seed;           // ノイズのシード値
 uniform float burstValue;     // クリック時の放射状バースト 0→1→0
 uniform float burstAmp;       // バーストの飛距離（imageResolution.y 比）
+uniform vec2  burstOrigin;    // バーストの基準点（クリック位置・画像空間）
 
 // ── フラグメントシェーダーへ渡す varying ──
 varying vec2 vUV;
@@ -198,10 +199,11 @@ void main(void) {
 
   pos = mix(pos, position * fromScale * effectScale * (0.2+0.8*randomValues.z) + baseOffset + offset1, a1);
 
-  // ── クリック: 中心から四方への放射状バースト ──
-  // offset = 画像中心からの相対位置 → その方向に外向きへ飛ばす。
-  // 中心付近の粒も飛ぶよう、ランダムなジッターを加えてから正規化。
-  vec2 burstDir = normalize(offset + (randomValues.xy - 0.5) * 80.0 + vec2(0.0001));
+  // ── クリック: クリック位置(burstOrigin)を基準に四方へ放射状バースト ──
+  // offset - burstOrigin = クリック点から各粒への方向 → その外向きへ飛ばす。
+  // 基準点ちょうどの粒も飛ぶよう、ランダムなジッターを加えてから正規化。
+  vec2 fromOrigin = offset - burstOrigin;
+  vec2 burstDir = normalize(fromOrigin + (randomValues.xy - 0.5) * 80.0 + vec2(0.0001));
   float burstReach = burstAmp * imageResolution.y * (0.5 + 0.7 * randomValues.z);
   pos.xy += burstDir * burstValue * burstReach;
   pos.z  += (randomValues.w - 0.5) * burstValue * burstAmp * imageResolution.y * 0.4;
