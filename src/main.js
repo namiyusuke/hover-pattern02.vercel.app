@@ -140,20 +140,9 @@ function writeSampleData(geometry, uniforms, { positions, colors, texture }) {
 }
 
 // ============================================================
-//  サンプル結果からカードの WebGL シーンを構築
+//  パーティクルメッシュ1枚を生成（front / back 共通）
 // ============================================================
-function buildCard(sample, params) {
-  const canvas = document.createElement('canvas');
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
-  renderer.setClearColor(0x000000, 0);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-
-  const scene = new THREE.Scene();
-  const camera = new THREE.OrthographicCamera(
-    -IMG_W / 2, IMG_W / 2, IMG_H / 2, -IMG_H / 2, 0.1, 1000
-  );
-  camera.position.z = 10;
-
+function createParticleMesh(sample, params) {
   const geometry = new THREE.InstancedBufferGeometry();
   writeQuadSize(geometry, params.size);
   geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([
@@ -164,7 +153,7 @@ function buildCard(sample, params) {
   const uniforms = {
     time:            { value: Math.random() * 1000 },
     animationValue0: { value: 1.0 }, // 1.0 = 集合（待機状態は写真/文字が見える）
-    animationValue1: { value: 0.0 }, // 0→1→0 でホバー演出
+    animationValue1: { value: 0.0 }, // 0→1 で散らばり（front=ホバー）
     offsetCoef:      { value: 1.0 },
     fromMin:         { value: new THREE.Vector3() },
     fromMax:         { value: new THREE.Vector3() },
@@ -176,7 +165,7 @@ function buildCard(sample, params) {
     seed:            { value: Math.random() * 100 },
     textTexture:     { value: null },
     opacity:         { value: params.opacity },
-    burstValue:      { value: 0.0 },          // クリックで 0→1→0
+    burstValue:      { value: 0.0 },          // クリックで 0→1→0（back）
     burstAmp:        { value: params.burstAmp }, // 飛距離
     burstOrigin:     { value: new THREE.Vector2(0, 0) }, // クリック基準点（画像空間）
   };
@@ -188,9 +177,46 @@ function buildCard(sample, params) {
     transparent: true, depthTest: false,
     blending: THREE.NormalBlending,
   });
-  scene.add(new THREE.Mesh(geometry, material));
+  const mesh = new THREE.Mesh(geometry, material);
+  return { geometry, uniforms, material, mesh };
+}
 
-  return { canvas, renderer, scene, camera, geometry, uniforms, material };
+// ============================================================
+//  カードの WebGL シーンを構築（3層）
+//   front      : 最前面のカバー。ホバーで散って裏を見せる
+//   backTop    : いま見えている裏画像。クリックで弾けて飛ぶ
+//   backBottom : 次に出てくる裏画像（backTop の奥に控える）
+//   → クリックのたび backBottom が昇格し、空き層に次画像を読み込む＝無限
+// ============================================================
+function buildCard(samples, params) {
+  const canvas = document.createElement('canvas');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+  renderer.setClearColor(0x000000, 0);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.OrthographicCamera(
+    -IMG_W / 2, IMG_W / 2, IMG_H / 2, -IMG_H / 2, 0.1, 1000
+  );
+  camera.position.z = 10;
+
+  const front      = createParticleMesh(samples.front, params);
+  const backTop    = createParticleMesh(samples.backTop, params);
+  const backBottom = createParticleMesh(samples.backBottom, params);
+
+  // renderOrder で重ね順を制御（大きいほど手前）
+  front.mesh.renderOrder = 2;
+  backTop.mesh.renderOrder = 1;
+  backBottom.mesh.renderOrder = 0;
+  scene.add(backBottom.mesh);
+  scene.add(backTop.mesh);
+  scene.add(front.mesh);
+
+  return {
+    canvas, renderer, scene, camera,
+    front, backTop, backBottom,
+    meshes: [front, backTop, backBottom],
+  };
 }
 
 const BLEND_MODES = {
@@ -202,12 +228,14 @@ const BLEND_MODES = {
 //  uniform / 粒サイズへ GUI パラメータを反映
 // ============================================================
 function applyParams(built, p) {
-  built.uniforms.fromMin.value.set(-p.scatterXY, -p.scatterXY * 0.8, -p.scatterZ);
-  built.uniforms.fromMax.value.set(p.scatterXY, p.scatterXY * 0.8, p.scatterZ);
-  built.uniforms.waveAmp.value.set(0.1 * p.wave, 0.08 * p.wave, 0.05 * p.wave);
-  built.uniforms.fromScale.value = p.fromScale;
-  built.uniforms.opacity.value = p.opacity;
-  built.uniforms.burstAmp.value = p.burstAmp;
+  built.meshes.forEach(({ uniforms }) => {
+    uniforms.fromMin.value.set(-p.scatterXY, -p.scatterXY * 0.8, -p.scatterZ);
+    uniforms.fromMax.value.set(p.scatterXY, p.scatterXY * 0.8, p.scatterZ);
+    uniforms.waveAmp.value.set(0.1 * p.wave, 0.08 * p.wave, 0.05 * p.wave);
+    uniforms.fromScale.value = p.fromScale;
+    uniforms.opacity.value = p.opacity;
+    uniforms.burstAmp.value = p.burstAmp;
+  });
 }
 
 // イージング
@@ -227,56 +255,86 @@ function pulse(p, out = 0.3, back = 0.4) {
 //  カードコンポーネント（DOM + ホバー演出 + 更新）
 //  写真は非同期ロードなので、読み込み後にシーンを差し込む。
 // ============================================================
-function createCard({ kind, src, word, label, color, glow }, params) {
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = url;
+  });
+}
+
+//  images : 事前ロード済み画像の配列（全カード共有）
+//  index  : このカードの front（カバー）画像インデックス
+function createCard({ images, index, glow }, params) {
   const el = document.createElement('article');
   el.className = 'card';
   el.style.setProperty('--glow', glow);
-  el.insertAdjacentHTML('beforeend', `
-    <div class="card-meta">
-      <div class="kicker">Hover me</div>
-      <div class="label">${label}</div>
-    </div>
-  `);
 
-  let scene = null;       // buildCard の戻り値（ロード完了後にセット）
-  let sampler = null;     // (step) => {positions, colors, texture}
-  let playing = false;
-  let progress = 0;
-  let bursting = false;   // クリックの放射状バースト
+  const N = images.length;
+  const frontIdx = index;                 // 最前面カバー（固定）
+  let curIdx  = (index + 1) % N;           // いま見えている裏画像（backTop）
+  let nextIdx = (index + 2) % N;           // 次に控える裏画像（backBottom）
+
+  let scene = null;
+  let topBack = null, bottomBack = null;   // backTop/backBottom の現在の参照（入れ替わる）
+  let hovering = false;
+  let hoverValue = 0;
+  let transitioning = false;               // クリック→次画像への遷移中
   let burstProgress = 0;
 
-  function attach(makeSampler) {
-    sampler = makeSampler;
-    scene = buildCard(sampler(params.step), params);
+  const sample = (i, step) => sampleFromPhoto(images[i], step);
+
+  function attach() {
+    scene = buildCard({
+      front:      sample(frontIdx, params.step),
+      backTop:    sample(curIdx, params.step),
+      backBottom: sample(nextIdx, params.step),
+    }, params);
+    topBack = scene.backTop;
+    bottomBack = scene.backBottom;
     applyParams(scene, params);
     applyBlend();
     el.insertBefore(scene.canvas, el.firstChild);
     resize();
   }
+  attach();
 
-  if (kind === 'text') {
-    attach((step) => sampleFromText(word, color, step));
-  } else {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => attach((step) => sampleFromPhoto(img, step));
-    img.onerror = () =>
-      attach((step) => sampleFromText(label.toUpperCase(), [0.7, 0.8, 1.0], step));
-    img.src = src;
-  }
+  // ホバー: front を散らして保持 → 裏（backTop）がめくれて見える
+  el.addEventListener('mouseenter', () => { hovering = true; });
+  el.addEventListener('mouseleave', () => { hovering = false; });
 
-  el.addEventListener('mouseenter', () => { playing = true; progress = 0; });
+  // クリック: めくれて見えている裏(backTop)を、その位置基準で弾けさせる
   el.addEventListener('click', (e) => {
-    // クリック位置 → 画像空間（offset と同じ中心原点・Y上向き）へ変換
+    if (!scene || transitioning) return;
     const rect = el.getBoundingClientRect();
-    const nx = (e.clientX - rect.left) / rect.width;   // 0..1
-    const ny = (e.clientY - rect.top) / rect.height;   // 0..1（上→下）
-    if (scene) scene.uniforms.burstOrigin.value.set(
-      (nx - 0.5) * IMG_W,   //  左-,右+
-      (0.5 - ny) * IMG_H    //  上+,下-
-    );
-    bursting = true; burstProgress = 0;
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+    topBack.uniforms.burstOrigin.value.set((nx - 0.5) * IMG_W, (0.5 - ny) * IMG_H);
+    transitioning = true; burstProgress = 0;
   });
+
+  // backTop が飛び去った後の昇格＆リサイクル（無限化の肝）
+  function advance() {
+    const flew = topBack;     // 飛んでいったメッシュ
+    topBack = bottomBack;     // 控えが昇格して新しい backTop
+    bottomBack = flew;        // 飛んだメッシュを backBottom として再利用
+
+    curIdx  = (curIdx + 1) % N;
+    nextIdx = (nextIdx + 1) % N;
+
+    // 飛んだメッシュに「次の次」の画像を読み込み、集合状態で最背面へ
+    writeSampleData(bottomBack.geometry, bottomBack.uniforms, sample(nextIdx, params.step));
+    bottomBack.uniforms.burstValue.value = 0;
+    bottomBack.uniforms.opacity.value = params.opacity;
+    bottomBack.mesh.renderOrder = 0;
+
+    // 昇格した新 backTop を中間層に
+    topBack.uniforms.burstValue.value = 0;
+    topBack.uniforms.opacity.value = params.opacity;
+    topBack.mesh.renderOrder = 1;
+  }
 
   function resize() {
     if (!scene) return;
@@ -286,56 +344,52 @@ function createCard({ kind, src, word, label, color, glow }, params) {
     scene.renderer.setSize(w, h, false);
   }
 
-  // GUI: uniform 系の即時反映
-  function apply() {
-    if (scene) applyParams(scene, params);
-  }
-  // GUI: 粒サイズ変更（ジオメトリ再構築）
+  // ── GUI 反映（全層） ──
+  function apply() { if (scene) applyParams(scene, params); }
   function applySize() {
-    if (scene) writeQuadSize(scene.geometry, params.size);
+    if (scene) scene.meshes.forEach((m) => writeQuadSize(m.geometry, params.size));
   }
-  // GUI: 密度（step）変更 → サンプリングし直し
   function regen() {
-    if (scene && sampler) writeSampleData(scene.geometry, scene.uniforms, sampler(params.step));
+    if (!scene) return;
+    writeSampleData(scene.front.geometry, scene.front.uniforms, sample(frontIdx, params.step));
+    writeSampleData(topBack.geometry, topBack.uniforms, sample(curIdx, params.step));
+    writeSampleData(bottomBack.geometry, bottomBack.uniforms, sample(nextIdx, params.step));
   }
-  // GUI: 合成モード切替
   function applyBlend() {
     if (!scene) return;
-    scene.material.blending = BLEND_MODES[params.blend] ?? THREE.NormalBlending;
-    scene.material.needsUpdate = true;
+    const b = BLEND_MODES[params.blend] ?? THREE.NormalBlending;
+    scene.meshes.forEach((m) => { m.material.blending = b; m.material.needsUpdate = true; });
   }
-  // GUI: ホバー演出を手動再生
-  function replay() { playing = true; progress = 0; }
-  // GUI: クリックバーストを手動再生
+  // GUI: 中心基準で1枚めくる
   function burst() {
-    if (scene) scene.uniforms.burstOrigin.value.set(0, 0); // 中心基準
-    bursting = true; burstProgress = 0;
+    if (!scene || transitioning) return;
+    topBack.uniforms.burstOrigin.value.set(0, 0);
+    transitioning = true; burstProgress = 0;
   }
 
   function update(dt) {
     if (!scene) return;
-    scene.uniforms.time.value += dt * 1000;
+    scene.meshes.forEach((m) => { m.uniforms.time.value += dt * 1000; });
 
-    if (playing) {
-      progress += dt / params.duration;
-      if (progress >= 1) { progress = 1; playing = false; }
-      // pulse: 散って“早めに”集合（後半は静止）。peak で最大量を調整
-      scene.uniforms.animationValue1.value =
-        playing ? pulse(progress) * params.peak : 0;
-    }
+    // ホバー: front の散らばり量を保持（ホバー中=peak / 離す=0）
+    const hoverTarget = hovering ? params.peak : 0;
+    const k = Math.min(1, dt / Math.max(0.0001, params.duration * 0.35));
+    hoverValue += (hoverTarget - hoverValue) * k;
+    scene.front.uniforms.animationValue1.value = hoverValue;
 
-    if (bursting) {
+    // クリック遷移: backTop を一方向に弾き飛ばしながらフェードアウト → 完了で次画像へ
+    if (transitioning) {
       burstProgress += dt / params.burstDuration;
-      if (burstProgress >= 1) { burstProgress = 1; bursting = false; }
-      // 速く飛び出し → 早めに集合して静止（黒い瞬間を短く）
-      scene.uniforms.burstValue.value =
-        bursting ? pulse(burstProgress, 0.22, 0.4) : 0;
+      const v = easeOutCubic(Math.min(1, burstProgress));
+      topBack.uniforms.burstValue.value = v;
+      topBack.uniforms.opacity.value = params.opacity * (1 - v); // 飛びながら消える
+      if (burstProgress >= 1) { advance(); transitioning = false; }
     }
 
     scene.renderer.render(scene.scene, scene.camera);
   }
 
-  return { el, update, resize, apply, applySize, regen, replay, applyBlend, burst };
+  return { el, update, resize, apply, applySize, regen, applyBlend, burst };
 }
 
 // ============================================================
@@ -347,63 +401,74 @@ const GLOWS = [
   'rgba(180, 140, 255, 0.5)', 'rgba(110, 210, 255, 0.5)',
 ];
 
-const configs = assetEntries.map((e, i) => ({
-  kind: 'photo', src: e.url, label: e.label, glow: GLOWS[i % GLOWS.length],
-}));
-
 // ============================================================
 //  全カード共有パラメータ（lil-gui で調整）
 // ============================================================
 const params = {
-  duration: 3,      // ホバー演出の長さ（秒）
-  peak: 1,          // 散らばりの最大量（1=完全に散る/写真が消える, 小さいほど写真が残る）
+  duration: 3,        // ホバーの反応の速さ（秒）
+  peak: 1,            // 散らばりの最大量（1=完全に散る）
   burstAmp: 1.3,      // クリック時の四方への飛距離
-  burstDuration: 1.3, // クリック演出の長さ（秒）
+  burstDuration: 0.5, // クリック演出の長さ（秒）
   blend: 'normal',    // 合成モード（normal=写真がきれい / additive=発光）
-  size: 2.0,       // 粒の大きさ
-  step: 3,         // サンプリング間隔（小さい=高精細・高負荷）
-  scatterXY: 0.35, // 散らばり範囲（XY）
-  scatterZ: 0.1,   // 散らばり範囲（奥行き Z）
-  wave: 1.0,       // 浮遊の波の強さ
-  fromScale: 0.7,  // 散らばり時の粒スケール
-  opacity: 1.0,    // 不透明度
+  size: 2.0,          // 粒の大きさ
+  step: 3,            // サンプリング間隔（小さい=高精細・高負荷）
+  scatterXY: 0.35,    // 散らばり範囲（XY）
+  scatterZ: 0.1,      // 散らばり範囲（奥行き Z）
+  wave: 1.0,          // 浮遊の波の強さ
+  fromScale: 0.7,     // 散らばり時の粒スケール
+  opacity: 1.0,       // 不透明度
 };
 
 // ============================================================
-//  グリッド構築
+//  全画像を事前ロード → グリッド構築（クリックで無限に裏返る）
 // ============================================================
 const grid = document.getElementById('cardGrid');
-const cards = configs.map((cfg, i) => {
-  const card = createCard(cfg, params);
-  card.el.insertAdjacentHTML('beforeend',
-    `<div class="card-index">0${i + 1}</div>`);
-  grid.appendChild(card.el);
-  return card;
-});
+let cards = [];
 
-requestAnimationFrame(() => cards.forEach((c) => c.resize()));
+// 画像が少なくてもグリッドが埋まるよう、最低6枚のカードを並べる
+const CARD_COUNT = Math.max(6, assetEntries.length);
+
+Promise.all(assetEntries.map((e) => loadImage(e.url)))
+  .then((images) => {
+    cards = Array.from({ length: CARD_COUNT }, (_, i) => {
+      const card = createCard(
+        { images, index: i % images.length, glow: GLOWS[i % GLOWS.length] },
+        params
+      );
+      card.el.insertAdjacentHTML('beforeend',
+        `<div class="card-index">0${i + 1}</div>`);
+      grid.appendChild(card.el);
+      return card;
+    });
+    requestAnimationFrame(() => cards.forEach((c) => c.resize()));
+    tick();
+  })
+  .catch((err) => console.error('画像の読み込みに失敗しました', err));
+
 window.addEventListener('resize', () => cards.forEach((c) => c.resize()));
 
 // ============================================================
 //  lil-gui
 // ============================================================
 const gui = new GUI({ title: 'Particle Cards' });
+gui.hide(); // 非表示（'h' キーで表示/非表示を切替）
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'h' || e.key === 'H') gui.show(gui._hidden);
+});
 const apply     = () => cards.forEach((c) => c.apply());
 const applySize = () => cards.forEach((c) => c.applySize());
 const applyBlend = () => cards.forEach((c) => c.applyBlend());
 const regen     = () => cards.forEach((c) => c.regen());
-const replayAll = () => cards.forEach((c) => c.replay());
 const burstAll  = () => cards.forEach((c) => c.burst());
 
 const fAnim = gui.addFolder('ホバー演出');
-fAnim.add(params, 'duration', 0.4, 4.0, 0.1).name('長さ(秒)');
+fAnim.add(params, 'duration', 0.4, 4.0, 0.1).name('反応の速さ(秒)');
 fAnim.add(params, 'peak', 0.1, 1.0, 0.05).name('散らばり量');
-fAnim.add({ replay: replayAll }, 'replay').name('▶ 再生（全カード）');
 
 const fBurst = gui.addFolder('クリック放射');
 fBurst.add(params, 'burstAmp', 0.3, 3.0, 0.1).name('飛距離').onChange(apply);
 fBurst.add(params, 'burstDuration', 0.4, 3.0, 0.1).name('長さ(秒)');
-fBurst.add({ burst: burstAll }, 'burst').name('💥 飛び散る（全カード）');
+fBurst.add({ burst: burstAll }, 'burst').name('💥 1枚めくる（全カード）');
 
 const fLook = gui.addFolder('見た目');
 fLook.add(params, 'blend', { '通常(写真がきれい)': 'normal', '加算(発光)': 'additive' })
@@ -424,4 +489,3 @@ function tick() {
   const dt = Math.min(clock.getDelta(), 0.05);
   cards.forEach((c) => c.update(dt));
 }
-tick();

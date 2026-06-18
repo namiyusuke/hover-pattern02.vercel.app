@@ -82,11 +82,22 @@ canvas {
   will-change: transform;
 }
 
+/* 裏側に敷く別画像（粒が散った隙間から覗く） */
+.card-back {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 0;
+}
+
 .card canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+  z-index: 1;
 }
 
 /* ── カード下部のラベル ── */
